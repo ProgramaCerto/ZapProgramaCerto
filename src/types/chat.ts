@@ -13,6 +13,14 @@ export interface User {
 export type MessageType = 'text' | 'image' | 'audio';
 export type MessageStatus = 'sending' | 'delivered' | 'read';
 
+export interface MessageReplyRef {
+  id: string;
+  text?: string;
+  senderName: string;
+  type: MessageType;
+  mediaUrl?: string;
+}
+
 export interface Message {
   id: string;
   chatId: string;
@@ -24,6 +32,11 @@ export interface Message {
   mediaUrl?: string; // photo base64/link or audio base64/link
   photosAttached?: string; // comma separated photo urls as requested
   audioDuration?: number; // duration in seconds
+  replyToId?: string;
+  replyToText?: string;
+  replyToSenderName?: string;
+  replyToType?: MessageType;
+  replyToMediaUrl?: string;
   timestamp: string;
   status: MessageStatus;
 }

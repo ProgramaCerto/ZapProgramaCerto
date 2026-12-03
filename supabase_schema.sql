@@ -52,9 +52,22 @@ CREATE TABLE IF NOT EXISTS public.mensagens (
     fotos_anexadas TEXT, -- links das fotos anexadas separados por vírgula
     audio_url TEXT,
     audio_duracao NUMERIC(6, 2) DEFAULT 0,
+    resposta_para_id UUID REFERENCES public.mensagens(id) ON DELETE SET NULL,
+    resposta_texto TEXT,
+    resposta_remetente TEXT,
+    resposta_tipo TEXT,
+    resposta_media_url TEXT,
     status TEXT NOT NULL DEFAULT 'nao_chegou',
     criado_em TIMESTAMPTZ DEFAULT TIMEZONE('utc', NOW())
 );
+
+-- Migração para adicionar colunas de resposta de mensagens caso a tabela já exista
+ALTER TABLE public.mensagens ADD COLUMN IF NOT EXISTS resposta_para_id UUID REFERENCES public.mensagens(id) ON DELETE SET NULL;
+ALTER TABLE public.mensagens ADD COLUMN IF NOT EXISTS resposta_texto TEXT;
+ALTER TABLE public.mensagens ADD COLUMN IF NOT EXISTS resposta_remetente TEXT;
+ALTER TABLE public.mensagens ADD COLUMN IF NOT EXISTS resposta_tipo TEXT;
+ALTER TABLE public.mensagens ADD COLUMN IF NOT EXISTS resposta_media_url TEXT;
+ALTER TABLE public.mensagens REPLICA IDENTITY FULL;
 
 CREATE INDEX IF NOT EXISTS idx_mensagens_conversa 
 ON public.mensagens (remetente_id, destinatario_id, criado_em);

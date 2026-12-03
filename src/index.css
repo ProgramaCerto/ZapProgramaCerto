@@ -122,9 +122,91 @@ body {
   }
 }
 
+@keyframes popoverIn {
+  0% {
+    opacity: 0;
+    transform: scale(0.86) translateY(-6px);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes bubblePopOut {
+  0% {
+    opacity: 1;
+    transform: scale(1);
+    filter: blur(0px);
+  }
+  35% {
+    opacity: 0.95;
+    transform: scale(1.07);
+    filter: blur(0px);
+  }
+  70% {
+    opacity: 0.45;
+    transform: scale(1.14);
+    filter: blur(1.5px);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(0.45);
+    filter: blur(4px);
+  }
+}
+
+@keyframes bubbleDroplet {
+  0% {
+    opacity: 0.95;
+    transform: translate(0, 0) scale(0.5);
+  }
+  45% {
+    opacity: 0.9;
+    transform: translate(calc(var(--tx, 0px) * 0.65), calc(var(--ty, 0px) * 0.65)) scale(1.15);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(var(--tx, 0px), var(--ty, 0px)) scale(0.15);
+  }
+}
+
+@keyframes replyHighlightFlash {
+  0% {
+    box-shadow: 0 0 0 0 rgba(37, 99, 235, 0.45);
+    transform: scale(1);
+  }
+  30% {
+    box-shadow: 0 0 0 8px rgba(37, 99, 235, 0.25);
+    transform: scale(1.02);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(37, 99, 235, 0);
+    transform: scale(1);
+  }
+}
+
 .animate-menu-dropdown {
   animation: menuDropdown 0.22s cubic-bezier(0.16, 1, 0.3, 1) forwards;
   transform-origin: top right;
+}
+
+.animate-popover-in {
+  animation: popoverIn 0.2s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.animate-bubble-pop {
+  animation: bubblePopOut 0.46s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  pointer-events: none;
+}
+
+.animate-bubble-droplet {
+  animation: bubbleDroplet 0.46s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  pointer-events: none;
+}
+
+.animate-reply-flash {
+  animation: replyHighlightFlash 0.9s ease-out;
 }
 
 .animate-panel-slide-left {

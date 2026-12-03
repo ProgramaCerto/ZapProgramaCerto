@@ -1,4 +1,4 @@
-import { User, Chat, Message } from '../types/chat';
+import { User, Chat, Message, MessageType, MessageReplyRef } from '../types/chat';
 import { soundEffects } from '../utils/audio';
 import { getSupabaseClient } from './supabase';
 import { uploadPhotoToSupabase } from './storageUpload';
@@ -17,6 +17,47 @@ export interface SavedContact {
   usuario_id: string;
   contato_id: string;
   nome_salvo: string;
+}
+
+const REPLY_PREFIX_REGEX = /^\[\[ZAP_REPLY:([^\]]+)\]\]\s*/;
+
+export function encodeReplyInText(text: string, replyTo?: MessageReplyRef): string {
+  if (!replyTo) return text;
+  const payload = {
+    id: replyTo.id,
+    s: replyTo.senderName,
+    t: replyTo.type,
+    x: (replyTo.text || '').slice(0, 140),
+    m: replyTo.mediaUrl || '',
+  };
+  const encoded = btoa(unescape(encodeURIComponent(JSON.stringify(payload))));
+  return `[[ZAP_REPLY:${encoded}]] ${text}`;
+}
+
+export function extractReplyFromText(rawText?: string): {
+  cleanText: string;
+  reply?: MessageReplyRef;
+} {
+  if (!rawText) return { cleanText: '' };
+  const match = rawText.match(REPLY_PREFIX_REGEX);
+  if (!match) return { cleanText: rawText };
+  try {
+    const jsonStr = decodeURIComponent(escape(atob(match[1])));
+    const parsed = JSON.parse(jsonStr);
+    const cleanText = rawText.replace(REPLY_PREFIX_REGEX, '');
+    return {
+      cleanText,
+      reply: {
+        id: parsed.id || '',
+        senderName: parsed.s || 'Mensagem',
+        type: parsed.t || 'text',
+        text: parsed.x || '',
+        mediaUrl: parsed.m || undefined,
+      },
+    };
+  } catch {
+    return { cleanText: rawText };
+  }
 }
 
 export function extractEmailAndCleanBio(rawBio?: string): { email?: string; cleanBio: string } {
@@ -64,6 +105,10 @@ class StorageService {
   private memoryContacts: SavedContact[] = [];
   private memoryMessages: Message[] = [];
   private memoryCurrentUser: User | null = null;
+
+  // Proteção para impedir que mensagens apagadas voltem durante polling concorrente
+  private deletedMessageIds = new Set<string>();
+  private deletedChatUntil = new Map<string, number>();
 
   constructor() {
     this.cleanDeviceStorage();
@@ -125,21 +170,74 @@ class StorageService {
     }
   }
 
-  private handleSupabaseMessageChange(payload: { eventType: string; new?: Record<string, unknown> }) {
-    if (payload.new) {
-      const row = payload.new as {
-        id: string;
-        remetente_id: string;
-        destinatario_id: string;
-        tipo: 'text' | 'image' | 'audio';
-        texto?: string;
-        fotos_anexadas?: string;
-        audio_url?: string;
-        audio_duracao?: number;
-        status?: string;
-        criado_em?: string;
-      };
+  private mapSupabaseRowToMessage(row: Record<string, any>): Message {
+    const { cleanText, reply: fallbackReply } = extractReplyFromText(row.texto);
+    const chatId = getConversationId(row.remetente_id, row.destinatario_id);
+    const mappedStatus: 'sending' | 'delivered' | 'read' =
+      row.status === 'lida' || row.status === 'read'
+        ? 'read'
+        : row.status === 'nao_lida' || row.status === 'delivered'
+        ? 'delivered'
+        : 'sending';
 
+    return {
+      id: row.id,
+      chatId,
+      senderId: row.remetente_id,
+      senderHandle: '',
+      recipientId: row.destinatario_id,
+      type: row.tipo || (row.fotos_anexadas ? 'image' : row.audio_url ? 'audio' : 'text'),
+      text: cleanText,
+      mediaUrl: row.fotos_anexadas || row.audio_url || '',
+      photosAttached: row.fotos_anexadas,
+      audioDuration: row.audio_duracao ? Number(row.audio_duracao) : 0,
+      replyToId: row.resposta_para_id || fallbackReply?.id,
+      replyToText: row.resposta_texto ?? fallbackReply?.text,
+      replyToSenderName: row.resposta_remetente ?? fallbackReply?.senderName,
+      replyToType: (row.resposta_tipo as MessageType | undefined) || fallbackReply?.type,
+      replyToMediaUrl: row.resposta_media_url || fallbackReply?.mediaUrl,
+      status: mappedStatus,
+      timestamp: row.criado_em || new Date().toISOString(),
+    };
+  }
+
+  private isMessageRecentlyDeleted(msgId: string, chatId: string, createdAt?: string): boolean {
+    if (this.deletedMessageIds.has(msgId)) return true;
+    const deletedAt = this.deletedChatUntil.get(chatId);
+    if (deletedAt) {
+      const msgTime = createdAt ? new Date(createdAt).getTime() : 0;
+      if (msgTime <= deletedAt) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private handleSupabaseMessageChange(payload: {
+    eventType: string;
+    new?: Record<string, unknown>;
+    old?: Record<string, unknown>;
+  }) {
+    if (payload.eventType === 'DELETE') {
+      const oldId = payload.old?.id as string | undefined;
+      if (oldId) {
+        this.deletedMessageIds.add(oldId);
+        const filtered = this.memoryMessages.filter((m) => m.id !== oldId);
+        if (filtered.length !== this.memoryMessages.length) {
+          this.saveMessages(filtered);
+        }
+      }
+      return;
+    }
+
+    if (payload.new) {
+      const row = payload.new as Record<string, any>;
+      const chatId = getConversationId(row.remetente_id, row.destinatario_id);
+      if (this.isMessageRecentlyDeleted(row.id, chatId, row.criado_em)) {
+        return;
+      }
+
+      const mappedMsg = this.mapSupabaseRowToMessage(row);
       const messages = this.getStoredMessages();
       let existingIndex = messages.findIndex((m) => m.id === row.id);
 
@@ -149,35 +247,11 @@ class StorageService {
           (m) =>
             m.senderId === row.remetente_id &&
             m.recipientId === row.destinatario_id &&
-            (m.text || '') === (row.texto || '') &&
-            m.type === (row.tipo || (row.fotos_anexadas ? 'image' : row.audio_url ? 'audio' : 'text')) &&
-            Math.abs(new Date(m.timestamp).getTime() - new Date(row.criado_em || Date.now()).getTime()) < 30000
+            (m.text || '') === (mappedMsg.text || '') &&
+            m.type === mappedMsg.type &&
+            Math.abs(new Date(m.timestamp).getTime() - new Date(mappedMsg.timestamp).getTime()) < 30000
         );
       }
-
-      const mappedStatus: 'sending' | 'delivered' | 'read' =
-        row.status === 'lida' || row.status === 'read'
-          ? 'read'
-          : row.status === 'nao_lida' || row.status === 'delivered'
-          ? 'delivered'
-          : 'sending';
-
-      const chatId = getConversationId(row.remetente_id, row.destinatario_id);
-
-      const mappedMsg: Message = {
-        id: row.id,
-        chatId,
-        senderId: row.remetente_id,
-        senderHandle: '',
-        recipientId: row.destinatario_id,
-        type: row.tipo || (row.fotos_anexadas ? 'image' : row.audio_url ? 'audio' : 'text'),
-        text: row.texto || '',
-        mediaUrl: row.fotos_anexadas || row.audio_url || '',
-        photosAttached: row.fotos_anexadas,
-        audioDuration: row.audio_duracao ? Number(row.audio_duracao) : 0,
-        status: mappedStatus,
-        timestamp: row.criado_em || new Date().toISOString(),
-      };
 
       const currentUser = this.getCurrentUser();
 
@@ -254,19 +328,31 @@ class StorageService {
         .limit(200);
 
       if (!error && remoteMsgs) {
-        const localMessages = [...this.memoryMessages];
-        let changed = false;
+        const remoteIdSet = new Set(remoteMsgs.map((rm) => rm.id));
+        const oldestRemoteTime =
+          remoteMsgs.length > 0 && remoteMsgs[0].criado_em
+            ? new Date(remoteMsgs[0].criado_em).getTime()
+            : 0;
+
+        // Remove mensagens já persistidas no banco que foram apagadas por qualquer uma das partes
+        const localMessages = this.memoryMessages.filter((lm) => {
+          if (this.deletedMessageIds.has(lm.id)) return false;
+          if (lm.id.startsWith('msg_')) return true;
+          if (remoteIdSet.has(lm.id)) return true;
+          if (remoteMsgs.length < 200) return false;
+          return new Date(lm.timestamp).getTime() < oldestRemoteTime;
+        });
+
+        let changed = localMessages.length !== this.memoryMessages.length;
 
         for (const rm of remoteMsgs) {
-          let idx = localMessages.findIndex((lm) => lm.id === rm.id);
-          const mappedStatus: 'sending' | 'delivered' | 'read' =
-            rm.status === 'lida' || rm.status === 'read'
-              ? 'read'
-              : rm.status === 'nao_lida' || rm.status === 'delivered'
-              ? 'delivered'
-              : 'sending';
-
           const chatId = getConversationId(rm.remetente_id, rm.destinatario_id);
+          if (this.isMessageRecentlyDeleted(rm.id, chatId, rm.criado_em)) {
+            continue;
+          }
+
+          const mapped = this.mapSupabaseRowToMessage(rm);
+          let idx = localMessages.findIndex((lm) => lm.id === rm.id);
 
           // Se não encontrou por ID exato, procura por mensagem otimista
           if (idx === -1) {
@@ -274,32 +360,19 @@ class StorageService {
               (lm) =>
                 lm.senderId === rm.remetente_id &&
                 lm.recipientId === rm.destinatario_id &&
-                (lm.text || '') === (rm.texto || '') &&
-                lm.type === (rm.tipo || (rm.fotos_anexadas ? 'image' : rm.audio_url ? 'audio' : 'text')) &&
-                Math.abs(new Date(lm.timestamp).getTime() - new Date(rm.criado_em || Date.now()).getTime()) < 30000
+                (lm.text || '') === (mapped.text || '') &&
+                lm.type === mapped.type &&
+                Math.abs(new Date(lm.timestamp).getTime() - new Date(mapped.timestamp).getTime()) < 30000
             );
             if (idx >= 0) {
               localMessages[idx].id = rm.id;
-              localMessages[idx].status = mappedStatus;
+              localMessages[idx].status = mapped.status;
               changed = true;
             }
           }
 
           if (idx === -1) {
-            localMessages.push({
-              id: rm.id,
-              chatId,
-              senderId: rm.remetente_id,
-              senderHandle: '',
-              recipientId: rm.destinatario_id,
-              type: rm.tipo || (rm.fotos_anexadas ? 'image' : rm.audio_url ? 'audio' : 'text'),
-              text: rm.texto || '',
-              mediaUrl: rm.fotos_anexadas || rm.audio_url || '',
-              photosAttached: rm.fotos_anexadas,
-              audioDuration: rm.audio_duracao ? Number(rm.audio_duracao) : 0,
-              status: mappedStatus,
-              timestamp: rm.criado_em || new Date().toISOString(),
-            });
+            localMessages.push(mapped);
             changed = true;
 
             // Make sure the contact user profile is cached in memory
@@ -317,19 +390,19 @@ class StorageService {
               notifyNewMessage({
                 senderName,
                 senderHandle: sender?.handle,
-                text: rm.texto || '',
-                type: rm.tipo || (rm.fotos_anexadas ? 'image' : rm.audio_url ? 'audio' : 'text'),
-                chatId: getConversationId(rm.remetente_id, rm.destinatario_id),
+                text: mapped.text,
+                type: mapped.type,
+                chatId,
                 avatarUrl: sender?.avatar,
               });
             }
-          } else if (localMessages[idx].status !== mappedStatus) {
-            localMessages[idx].status = mappedStatus;
+          } else if (localMessages[idx].status !== mapped.status) {
+            localMessages[idx].status = mapped.status;
             changed = true;
           }
         }
 
-        if (changed || localMessages.length !== this.memoryMessages.length) {
+        if (changed) {
           this.saveMessages(localMessages);
         }
       }
@@ -1084,6 +1157,7 @@ class StorageService {
     mediaUrl?: string;
     photosAttached?: string;
     audioDuration?: number;
+    replyTo?: MessageReplyRef;
   }): Promise<Message> {
     const resolvedRecipientId =
       params.recipientId ||
@@ -1126,6 +1200,11 @@ class StorageService {
         photosAttachedToStore ||
         (params.type === 'image' && mediaUrlToStore ? mediaUrlToStore : undefined),
       audioDuration: params.audioDuration,
+      replyToId: params.replyTo?.id,
+      replyToText: params.replyTo?.text,
+      replyToSenderName: params.replyTo?.senderName,
+      replyToType: params.replyTo?.type,
+      replyToMediaUrl: params.replyTo?.mediaUrl,
       timestamp: new Date().toISOString(),
       status: 'sending',
     };
@@ -1141,20 +1220,55 @@ class StorageService {
     const client = getSupabaseClient();
     if (client && resolvedRecipientId) {
       try {
-        const { data, error } = await client
+        const basePayload: Record<string, any> = {
+          remetente_id: params.senderId,
+          destinatario_id: resolvedRecipientId,
+          tipo: params.type,
+          texto: params.text,
+          fotos_anexadas: newMessage.photosAttached,
+          audio_url: params.type === 'audio' ? params.mediaUrl : null,
+          audio_duracao: params.audioDuration || 0,
+          status: 'nao_lida',
+        };
+
+        if (params.replyTo) {
+          basePayload.resposta_para_id = params.replyTo.id.startsWith('msg_') ? null : params.replyTo.id;
+          basePayload.resposta_texto = params.replyTo.text || '';
+          basePayload.resposta_remetente = params.replyTo.senderName || '';
+          basePayload.resposta_tipo = params.replyTo.type || 'text';
+          basePayload.resposta_media_url = params.replyTo.mediaUrl || null;
+        }
+
+        let insertResult = await client
           .from('mensagens')
-          .insert({
-            remetente_id: params.senderId,
-            destinatario_id: resolvedRecipientId,
-            tipo: params.type,
-            texto: params.text,
-            fotos_anexadas: newMessage.photosAttached,
-            audio_url: params.type === 'audio' ? params.mediaUrl : null,
-            audio_duracao: params.audioDuration || 0,
-            status: 'nao_lida',
-          })
+          .insert(basePayload)
           .select()
           .maybeSingle();
+
+        // Fallback automático caso as colunas de resposta ainda não tenham sido criadas no Supabase
+        if (
+          insertResult.error &&
+          params.replyTo &&
+          (insertResult.error.code === '42703' || insertResult.error.message?.includes('resposta_'))
+        ) {
+          const fallbackText = encodeReplyInText(params.text || '', params.replyTo);
+          insertResult = await client
+            .from('mensagens')
+            .insert({
+              remetente_id: params.senderId,
+              destinatario_id: resolvedRecipientId,
+              tipo: params.type,
+              texto: fallbackText,
+              fotos_anexadas: newMessage.photosAttached,
+              audio_url: params.type === 'audio' ? params.mediaUrl : null,
+              audio_duracao: params.audioDuration || 0,
+              status: 'nao_lida',
+            })
+            .select()
+            .maybeSingle();
+        }
+
+        const { data, error } = insertResult;
 
         if (error) {
           console.error('Erro ao inserir mensagem no banco de dados:', error);
@@ -1309,10 +1423,11 @@ class StorageService {
   }
 
   public async deleteMessage(messageId: string, forEveryone = true) {
+    this.deletedMessageIds.add(messageId);
     const messages = this.getStoredMessages().filter((m) => m.id !== messageId);
     this.saveMessages(messages);
 
-    if (forEveryone) {
+    if (forEveryone && !messageId.startsWith('msg_')) {
       const client = getSupabaseClient();
       if (client) {
         try {
@@ -1326,25 +1441,35 @@ class StorageService {
   }
 
   public async deleteChat(chatId: string, user1Id: string, user2Id: string) {
+    // Registra timestamp da exclusão para evitar que polling concorrente re-insira mensagens apagadas
+    this.deletedChatUntil.set(chatId, Date.now());
+    const chatMessageIds = this.memoryMessages
+      .filter((m) => m.chatId === chatId)
+      .map((m) => m.id);
+    for (const id of chatMessageIds) {
+      this.deletedMessageIds.add(id);
+    }
+
     // Remove mensagens da conversa em memória
     const filtered = this.getStoredMessages().filter((m) => m.chatId !== chatId);
     this.saveMessages(filtered);
 
-    // Remove mensagens no banco de dados Supabase
+    // Remove mensagens no banco de dados Supabase em paralelo
     const client = getSupabaseClient();
     if (client) {
       try {
-        await client
-          .from('mensagens')
-          .delete()
-          .eq('remetente_id', user1Id)
-          .eq('destinatario_id', user2Id);
-
-        await client
-          .from('mensagens')
-          .delete()
-          .eq('remetente_id', user2Id)
-          .eq('destinatario_id', user1Id);
+        await Promise.all([
+          client
+            .from('mensagens')
+            .delete()
+            .eq('remetente_id', user1Id)
+            .eq('destinatario_id', user2Id),
+          client
+            .from('mensagens')
+            .delete()
+            .eq('remetente_id', user2Id)
+            .eq('destinatario_id', user1Id),
+        ]);
       } catch (e) {
         console.warn('Erro ao apagar conversa no banco de dados:', e);
       }

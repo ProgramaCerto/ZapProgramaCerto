@@ -220,7 +220,7 @@ export const CameraCaptureModal: React.FC<CameraCaptureModalProps> = ({
                 className="py-2.5 px-5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold rounded-xl shadow-xs transition inline-flex items-center gap-2 cursor-pointer"
               >
                 <Send className="w-4 h-4" />
-                <span>Enviar Foto</span>
+                <span>Editar e Enviar</span>
               </button>
             </>
           ) : (
